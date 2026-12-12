@@ -12,7 +12,7 @@ const mangayomiSources = [
     "hasCloudflare": true,
     "sourceCodeUrl": "https://raw.githubusercontent.com/andy0405-bot/mangayomi-sbxh/main/source.js",
     "apiUrl": "",
-    "version": "0.1.5",
+    "version": "0.1.6",
     "isManga": true,
     "itemType": 0,
     "isFullData": false,
@@ -42,7 +42,28 @@ class DefaultExtension extends MProvider {
   path(url) {
     return url.replace(/^https?:\/\/[^/]+/i, "") || "/";
   }
-  async doc(path) {
+  async doc(path, reader = false) {
+    const target = this.absolute(path);
+    if (!this.webOnly) {
+      try { return await this.httpDoc(target); }
+      catch (error) {
+        // Only a transport disconnect before an HTTP response. Never retry HTTP denials.
+        if (!/Connection terminated during handshake/i.test(String(error)) ||
+            !target.startsWith(this.base + "/")) throw error;
+        this.webOnly = true;
+      }
+    }
+    if (!target.startsWith(this.base + "/")) throw new Error("웹뷰 주소가 사이트와 달라.");
+    if (reader) return null; // The existing reader opens its own WebView once.
+    const script = "(" + documentScript + ")(" + JSON.stringify(target) + ")";
+    const result = await evaluateJavascriptViaWebview(target, {}, [script], 30);
+    if (!result) throw new Error("웹뷰에서 페이지 응답을 받지 못했어.");
+    const data = JSON.parse(result);
+    if (data.error) throw new Error(data.error);
+    if (!data.html) throw new Error("웹뷰에서 읽을 내용이 없어.");
+    return new Document(data.html);
+  }
+  async httpDoc(path) {
     var url = this.absolute(path);
     var response = await this.client.get(url, {
       "User-Agent": "Mozilla/5.0 (compatible; Mangayomi)",
@@ -241,7 +262,8 @@ class DefaultExtension extends MProvider {
 
   async getPageList(url) {
     const chapter = this.absolute(url);
-    const doc = await this.doc(chapter);
+    const doc = await this.doc(chapter, true);
+    if (!doc) return this.webPages(chapter);
     const container = doc.select(".vw-imgs")[0];
     const expected = Number(this.attr(container, "data-viewer-image-count"));
     const pages = new Set();
@@ -260,6 +282,10 @@ class DefaultExtension extends MProvider {
     if (!container && !doc.select(".vw-root .viewer-loading").length) {
       throw new Error("회차 본문 뷰어를 찾지 못했어. 페이지 형식 또는 접근 상태를 확인해 줘.");
     }
+    return this.webPages(chapter);
+  }
+  async webPages(chapter) {
+    const asPages = urls => urls.map(url => ({url, headers: {Referer: this.base + "/"}}));
     // Use the site's normal reader. No private APIs, session export or script modification.
     const script = "(" + readerScript + ")(" + JSON.stringify(chapter) + ")";
     const result = await evaluateJavascriptViaWebview(chapter, {}, [script], 95);
@@ -278,6 +304,24 @@ class DefaultExtension extends MProvider {
 }
 
 
+const documentScript = String.raw`function readDocument(target) {
+  const send = value => window.flutter_inappwebview.callHandler("setResponse", JSON.stringify(value));
+  const url = new URL(target);
+  if (location.origin !== url.origin || location.pathname !== url.pathname || location.search !== url.search) {
+    return send({error:"웹뷰 주소가 변경됐어. 로그인 또는 사이트 주소를 확인해 줘."});
+  }
+  if (/Just a moment|Access denied|Forbidden|로그인 필요|접근 거부|Too Many Requests/i.test(document.title) ||
+      document.querySelector("#challenge-form, #challenge-running")) {
+    return send({error:"웹뷰에서 인증 또는 접근 제한이 확인됐어."});
+  }
+  if (url.pathname === "/manhwa/updates" && !document.querySelector("li.upd-card")) {
+    return send({error:"웹뷰에 작품 카드가 없어. 사이트 표시 상태를 확인해 줘."});
+  }
+  const root = document.documentElement.cloneNode(true);
+  root.querySelectorAll("script,style,iframe,noscript,input,textarea,meta:not([property='og:image'])").forEach(n => n.remove());
+  send({html:root.outerHTML});
+}`;
+
 const readerScript = String.raw`function readRenderedChapter(chapter) {
   const send = value => window.flutter_inappwebview.callHandler("setResponse", JSON.stringify(value));
   const deadline = Date.now() + 80000;
@@ -288,6 +332,10 @@ const readerScript = String.raw`function readRenderedChapter(chapter) {
     const target = new URL(chapter);
     if (location.origin !== target.origin || location.pathname !== target.pathname) {
       send({error: "회차 URL이 다른 페이지로 이동했어."});
+      return;
+    }
+    if (/Just a moment|Access denied|Forbidden|Too Many Requests/i.test(document.title) || document.querySelector("#challenge-form, #challenge-running")) {
+      send({error:"웹뷰에서 인증 또는 접근 제한이 확인됐어."});
       return;
     }
     const viewer = document.querySelector(".vw-imgs");
