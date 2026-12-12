@@ -12,19 +12,18 @@ const mangayomiSources = [
     "hasCloudflare": true,
     "sourceCodeUrl": "https://raw.githubusercontent.com/andy0405-bot/mangayomi-sbxh/main/source.js",
     "apiUrl": "",
-    "version": "0.1.7",
+    "version": "0.1.8",
     "isManga": true,
     "itemType": 0,
     "isFullData": false,
     "appMinVerReq": "0.5.0",
     "additionalParams": "",
     "sourceCodeLanguage": 1,
-    "notes": "0.1.7 진단판 · 목록이 멈추면 이 소스에서 sb진단 검색"
+    "notes": "0.1.8 웹뷰 · 목록이 멈추면 이 소스에서 sb진단 검색"
   }
 ];
 
 class DefaultExtension extends MProvider {
-  constructor() { super(); this.client = new Client({useDartHttpClient: true}); }
   get base() {
     const configured = this.source && this.source.baseUrl;
     return !configured || /^https?:\/\/sbxh9\.com\/?$/i.test(configured)
@@ -42,19 +41,9 @@ class DefaultExtension extends MProvider {
   path(url) {
     return url.replace(/^https?:\/\/[^/]+/i, "") || "/";
   }
-  async doc(path, reader = false, mark = () => {}) {
+  async doc(path, mark = () => {}) {
     const target = this.absolute(path);
-    if (!this.webOnly) {
-      try { mark("H1 일반 연결 응답 대기"); return await this.httpDoc(target, mark); }
-      catch (error) {
-        // Only a transport disconnect before an HTTP response. Never retry HTTP denials.
-        if (!/Connection terminated during handshake/i.test(String(error)) ||
-            !target.startsWith(this.base + "/")) throw error;
-        this.webOnly = true;
-      }
-    }
     if (!target.startsWith(this.base + "/")) throw new Error("웹뷰 주소가 사이트와 달라.");
-    if (reader) return null; // The existing reader opens its own WebView once.
     const script = "(" + documentScript + ")(" + JSON.stringify(target) + ")";
     mark("W1 백그라운드 웹뷰 응답 대기");
     const result = await evaluateJavascriptViaWebview(target, {}, [script], 30);
@@ -68,25 +57,10 @@ class DefaultExtension extends MProvider {
     mark("W5 웹뷰 HTML 해석");
     return new Document(data.html);
   }
-  async httpDoc(path, mark) {
-    var url = this.absolute(path);
-    var response = await this.client.get(url, {
-      "User-Agent": "Mozilla/5.0 (compatible; Mangayomi)",
-      "Referer": this.base + "/"
-    });
-    mark("H2 HTTP " + response.statusCode);
-    if (response.statusCode < 200 || response.statusCode >= 300) throw new Error("HTTP " + response.statusCode + " " + this.path(url));
-    var html = response.body || "";
-    if (!html || /(?:403 Forbidden|Access Denied|개발자 도구 차단)/i.test(html.substring(0, 1000))) {
-      throw new Error("사이트 응답이 차단됐거나 비어 있음. 브라우저 HTML만으로 실접속은 확인되지 않음.");
-    }
-    mark("H3 일반 HTML 해석");
-    return new Document(html);
-  }
   text(el) { return el ? String(el.text || "").trim() : ""; }
   attr(el, key) { return el ? String(el.attr(key) || "") : ""; }
   async listing(page, byEpisode) {
-    const key = "sb-diag-017-" + (byEpisode ? "latest" : "popular");
+    const key = "sb-diag-018-" + (byEpisode ? "latest" : "popular");
     const started = Date.now();
     let stage = "L0 목록 시작", timer, finished = false;
     const mark = label => {
@@ -111,14 +85,14 @@ class DefaultExtension extends MProvider {
       const where = stage;
       mark(where + " · 실패");
       const message = String(err).split("\n")[0].replace(/https?:\/\/\S+/gi,"[주소]").slice(0,120);
-      throw new Error("[SB 017 " + where + "] " + message);
+      throw new Error("[SB 018 " + where + "] " + message);
     } finally {
       finished = true;
       if (timer !== undefined) clearTimeout(timer);
     }
   }
   async readList(page, byEpisode, mark) {
-    const doc = await this.doc("/manhwa/updates" + (page === 1 ? "" : "?page=" + page), false, mark);
+    const doc = await this.doc("/manhwa/updates" + (page === 1 ? "" : "?page=" + page), mark);
     mark("L1 페이지 확인");
     const pager = doc.select(".upd-pager")[0];
     const active = pager && Number(this.text(pager.selectFirst(".is-active")));
@@ -170,8 +144,8 @@ class DefaultExtension extends MProvider {
     if (page > 1) return {list:[],hasNextPage:false};
     if (String(query).trim().toLowerCase() === "sb진단") {
       const prefs = new SharedPreferences();
-      const read = suffix => prefs.getString("sb-diag-017-" + suffix, "") || "기록 없음";
-      throw new Error("[SB 017 · UTC] 인기 " + read("popular") + " / 최신 " + read("latest"));
+      const read = suffix => prefs.getString("sb-diag-018-" + suffix, "") || "기록 없음";
+      throw new Error("[SB 018 · UTC] 인기 " + read("popular") + " / 최신 " + read("latest"));
     }
     // Search HTML was not part of the supplied snapshots; do not claim supported.
     // Best-effort use of verified search form parameters.
@@ -289,51 +263,9 @@ class DefaultExtension extends MProvider {
       author:this.text(author),description:this.text(intro),genre:genres,
       status: d.select(".pill-status.ongoing").length ? 0 : 5, chapters:chapters};
   }
-  pageAddress(value, chapter) {
-    const ref = (value || "").trim();
-    if (!ref || /^[?#]/.test(ref) || /[\s\\]/.test(ref)) return "";
-    if (/^https?:\/\/[^/?#]+/i.test(ref)) return ref;
-    if (/^[a-z][\w+.-]*:/i.test(ref)) return "";
-    const origin = chapter.match(/^(https?:)\/\/[^/?#]+/i);
-    if (!origin) return "";
-    if (ref.startsWith("//")) return origin[1] + ref;
-    const basePath = chapter.slice(origin[0].length).split(/[?#]/)[0];
-    const path = ref.startsWith("/") ? ref : basePath.replace(/[^/]*$/, "") + ref;
-    const suffix = path.search(/[?#]/);
-    const parts = (suffix < 0 ? path : path.slice(0, suffix)).split("/");
-    const clean = [];
-    for (const part of parts.slice(1)) {
-      if (part === "..") clean.pop();
-      else if (part !== ".") clean.push(part);
-    }
-    return origin[0] + "/" + clean.join("/") + (suffix < 0 ? "" : path.slice(suffix));
-  }
-
   async getPageList(url) {
     const chapter = this.absolute(url);
-    const doc = await this.doc(chapter, true);
-    if (!doc) return this.webPages(chapter);
-    const container = doc.select(".vw-imgs")[0];
-    const expected = Number(this.attr(container, "data-viewer-image-count"));
-    const pages = new Set();
-    let missing = false;
-    for (const img of doc.select(".vw-imgs img.viewer-ratio-img")) {
-      const address = this.pageAddress(this.attr(img, "data-src"), chapter)
-        || this.pageAddress(this.attr(img, "src"), chapter);
-      if (address) pages.add(address);
-      else missing = true;
-    }
-    const asPages = urls => urls.map(url => ({url, headers: {Referer: this.base + "/"}}));
-    if (pages.size && !missing && (expected ? pages.size === expected : this.attr(container, "data-viewer-virtualized") !== "1")) {
-      return asPages(Array.from(pages));
-    }
-
-    if (!container && !doc.select(".vw-root .viewer-loading").length) {
-      throw new Error("회차 본문 뷰어를 찾지 못했어. 페이지 형식 또는 접근 상태를 확인해 줘.");
-    }
-    return this.webPages(chapter);
-  }
-  async webPages(chapter) {
+    if (!chapter.startsWith(this.base + "/manhwa/")) throw new Error("회차 주소가 사이트와 달라.");
     const asPages = urls => urls.map(url => ({url, headers: {Referer: this.base + "/"}}));
     // Use the site's normal reader. No private APIs, session export or script modification.
     const script = "(" + readerScript + ")(" + JSON.stringify(chapter) + ")";
@@ -353,18 +285,40 @@ class DefaultExtension extends MProvider {
 }
 
 
+const accessCheck = String.raw`function blocked() {
+  const nav = window.performance && window.performance.getEntriesByType("navigation")[0];
+  return !!((nav && nav.responseStatus >= 400) ||
+    /Just a moment|Access denied|Forbidden|로그인 필요|접근 거부|Too Many Requests|^403|^429/i.test(document.title) ||
+    document.querySelector("#challenge-form, #challenge-running") ||
+    (document.querySelector("form input[type=password]") && !document.querySelector("li.upd-card, .vw-imgs, .hero-v2-title, a[href^='/manhwa/']")));
+}`;
+
 const documentScript = String.raw`function readDocument(target) {
+  ${accessCheck}
   const send = value => window.flutter_inappwebview.callHandler("setResponse", JSON.stringify(value));
   const url = new URL(target);
   if (location.origin !== url.origin || location.pathname !== url.pathname || location.search !== url.search) {
     return send({error:"웹뷰 주소가 변경됐어. 로그인 또는 사이트 주소를 확인해 줘."});
   }
-  if (/Just a moment|Access denied|Forbidden|로그인 필요|접근 거부|Too Many Requests/i.test(document.title) ||
-      document.querySelector("#challenge-form, #challenge-running")) {
+  if (blocked()) {
     return send({error:"웹뷰에서 인증 또는 접근 제한이 확인됐어."});
   }
-  if (url.pathname === "/manhwa/updates" && !document.querySelector("li.upd-card")) {
-    return send({error:"웹뷰에 작품 카드가 없어. 사이트 표시 상태를 확인해 줘."});
+  if (url.pathname === "/manhwa/updates") {
+    const until = Date.now() + 6000;
+    function readCards() {
+      if (location.href.split("#")[0] !== url.href.split("#")[0] || blocked()) {
+        return send({error:"웹뷰에서 접근 제한 또는 주소 변경을 확인했어."});
+      }
+      const cards = document.querySelectorAll("li.upd-card");
+      if (!cards.length) {
+        if (Date.now() < until) return setTimeout(readCards, 250);
+        return send({error:"웹뷰에 작품 카드가 없어. 사이트 표시 상태를 확인해 줘."});
+      }
+      const pager = document.querySelector(".upd-pager");
+      const html = Array.from(cards, card => card.outerHTML).join("") + (pager ? pager.outerHTML : "");
+      send({html});
+    }
+    return readCards();
   }
   const root = document.documentElement.cloneNode(true);
   root.querySelectorAll("script,style,iframe,noscript,input,textarea,meta:not([property='og:image'])").forEach(n => n.remove());
@@ -372,6 +326,7 @@ const documentScript = String.raw`function readDocument(target) {
 }`;
 
 const readerScript = String.raw`function readRenderedChapter(chapter) {
+  ${accessCheck}
   const send = value => window.flutter_inappwebview.callHandler("setResponse", JSON.stringify(value));
   const deadline = Date.now() + 80000;
   const urls = new Map();
@@ -379,11 +334,11 @@ const readerScript = String.raw`function readRenderedChapter(chapter) {
   let started = false;
   function collect() {
     const target = new URL(chapter);
-    if (location.origin !== target.origin || location.pathname !== target.pathname) {
+    if (location.origin !== target.origin || location.pathname !== target.pathname || location.search !== target.search) {
       send({error: "회차 URL이 다른 페이지로 이동했어."});
       return;
     }
-    if (/Just a moment|Access denied|Forbidden|Too Many Requests/i.test(document.title) || document.querySelector("#challenge-form, #challenge-running")) {
+    if (blocked()) {
       send({error:"웹뷰에서 인증 또는 접근 제한이 확인됐어."});
       return;
     }
