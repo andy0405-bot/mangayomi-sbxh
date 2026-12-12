@@ -12,14 +12,14 @@ const mangayomiSources = [
     "hasCloudflare": true,
     "sourceCodeUrl": "https://raw.githubusercontent.com/andy0405-bot/mangayomi-sbxh/main/source.js",
     "apiUrl": "",
-    "version": "0.1.8",
+    "version": "0.1.9",
     "isManga": true,
     "itemType": 0,
     "isFullData": false,
     "appMinVerReq": "0.5.0",
     "additionalParams": "",
     "sourceCodeLanguage": 1,
-    "notes": "0.1.8 웹뷰 · 목록이 멈추면 이 소스에서 sb진단 검색"
+    "notes": "0.1.9 웹뷰 · 목록이 멈추면 이 소스에서 sb진단 검색"
   }
 ];
 
@@ -53,6 +53,7 @@ class DefaultExtension extends MProvider {
     const data = JSON.parse(result);
     mark("W4 웹뷰 페이지 확인");
     if (data.error) throw new Error(data.error);
+    if (Array.isArray(data.cards) && path.startsWith("/manhwa/updates")) return data;
     if (!data.html) throw new Error("웹뷰에서 읽을 내용이 없어.");
     mark("W5 웹뷰 HTML 해석");
     return new Document(data.html);
@@ -60,7 +61,7 @@ class DefaultExtension extends MProvider {
   text(el) { return el ? String(el.text || "").trim() : ""; }
   attr(el, key) { return el ? String(el.attr(key) || "") : ""; }
   async listing(page, byEpisode) {
-    const key = "sb-diag-018-" + (byEpisode ? "latest" : "popular");
+    const key = "sb-diag-019-" + (byEpisode ? "latest" : "popular");
     const started = Date.now();
     let stage = "L0 목록 시작", timer, finished = false;
     const mark = label => {
@@ -85,7 +86,7 @@ class DefaultExtension extends MProvider {
       const where = stage;
       mark(where + " · 실패");
       const message = String(err).split("\n")[0].replace(/https?:\/\/\S+/gi,"[주소]").slice(0,120);
-      throw new Error("[SB 018 " + where + "] " + message);
+      throw new Error("[SB 019 " + where + "] " + message);
     } finally {
       finished = true;
       if (timer !== undefined) clearTimeout(timer);
@@ -94,22 +95,14 @@ class DefaultExtension extends MProvider {
   async readList(page, byEpisode, mark) {
     const doc = await this.doc("/manhwa/updates" + (page === 1 ? "" : "?page=" + page), mark);
     mark("L1 페이지 확인");
-    const pager = doc.select(".upd-pager")[0];
-    const active = pager && Number(this.text(pager.selectFirst(".is-active")));
+    const {cards,active,hasNextPage} = doc;
+    if (!Array.isArray(cards)) throw new Error("웹뷰 목록 형식이 달라.");
     if (page > 1 && active !== page) return {list: [], hasNextPage: false};
-    const hasNextPage = !!pager && pager.select('button[aria-label="끝 페이지"]:not([disabled])').length > 0;
     const list = [], seen = new Set(), times = {};
-    const cards = doc.select("li.upd-card");
     mark("L2 작품 카드 " + cards.length + "개");
-    for (const card of cards) {
-      const episode = this.attr(card.selectFirst("a.upd-card-main"), "href");
-      const series = this.attr(card.selectFirst("a.upd-allbtn"), "href") ||
-        episode.replace(/^(\/manhwa\/[^/]+)\/[^/]+$/, "$1");
-      const name = this.text(card.selectFirst(".upd-title"));
-      if (!series || !name) continue;
-      const clock = card.selectFirst("time.upd-thumb-time");
-      const iso = this.attr(clock, "datetime") || this.attr(clock, "title");
-      const label = this.text(clock);
+    for (const {episode,series:link,name,iso,label,cover} of cards) {
+      const series = link || episode.replace(/^(\/manhwa\/[^/]+)\/[^/]+$/, "$1");
+      if (!/^\/manhwa\/[^/?#]+\/?$/.test(series) || !name) continue;
       if (episode && /^\d\d\/\d\d \d\d:\d\d$/.test(label) && Number.isFinite(Date.parse(iso))) {
         times[episode] = [String(Date.parse(iso)), label];
       }
@@ -117,7 +110,7 @@ class DefaultExtension extends MProvider {
       if (seen.has(key)) continue;
       seen.add(key);
       list.push({name, link: this.absolute(series),
-        imageUrl: this.absolute(this.attr(card.selectFirst(".upd-thumb img"), "src"))});
+        imageUrl: this.absolute(cover)});
     }
     if (page === 1 && !list.length) throw new Error("목록에 유효한 작품이 없어.");
     mark("L3 업로드 시각 저장");
@@ -144,8 +137,8 @@ class DefaultExtension extends MProvider {
     if (page > 1) return {list:[],hasNextPage:false};
     if (String(query).trim().toLowerCase() === "sb진단") {
       const prefs = new SharedPreferences();
-      const read = suffix => prefs.getString("sb-diag-018-" + suffix, "") || "기록 없음";
-      throw new Error("[SB 018 · UTC] 인기 " + read("popular") + " / 최신 " + read("latest"));
+      const read = suffix => prefs.getString("sb-diag-019-" + suffix, "") || "기록 없음";
+      throw new Error("[SB 019 · UTC] 인기 " + read("popular") + " / 최신 " + read("latest"));
     }
     // Search HTML was not part of the supplied snapshots; do not claim supported.
     // Best-effort use of verified search form parameters.
@@ -285,8 +278,37 @@ class DefaultExtension extends MProvider {
 }
 
 
+// Wait for the app channel without issuing a second page request.
+const responseBridge = String.raw`let completed = false;
+  function send(value) {
+    if (completed) return;
+    completed = true;
+    const payload = JSON.stringify(value);
+    const deadline = Date.now() + 5000;
+    let sent = false, timer;
+    function flush() {
+      if (sent) return;
+      const bridge = window.flutter_inappwebview;
+      if (bridge && typeof bridge.callHandler === "function") {
+        sent = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (window.removeEventListener) window.removeEventListener("flutterInAppWebViewPlatformReady", flush);
+        bridge.callHandler("setResponse", payload);
+        return;
+      }
+      if (Date.now() < deadline) {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(flush, 100);
+      } else if (window.removeEventListener) {
+        window.removeEventListener("flutterInAppWebViewPlatformReady", flush);
+      }
+    }
+    if (window.addEventListener) window.addEventListener("flutterInAppWebViewPlatformReady", flush);
+    flush();
+  }`;
+
 const accessCheck = String.raw`function blocked() {
-  const nav = window.performance && window.performance.getEntriesByType("navigation")[0];
+  const nav = window.performance && typeof window.performance.getEntriesByType === "function" && window.performance.getEntriesByType("navigation")[0];
   return !!((nav && nav.responseStatus >= 400) ||
     /Just a moment|Access denied|Forbidden|로그인 필요|접근 거부|Too Many Requests|^403|^429/i.test(document.title) ||
     document.querySelector("#challenge-form, #challenge-running") ||
@@ -295,7 +317,7 @@ const accessCheck = String.raw`function blocked() {
 
 const documentScript = String.raw`function readDocument(target) {
   ${accessCheck}
-  const send = value => window.flutter_inappwebview.callHandler("setResponse", JSON.stringify(value));
+  ${responseBridge}
   const url = new URL(target);
   if (location.origin !== url.origin || location.pathname !== url.pathname || location.search !== url.search) {
     return send({error:"웹뷰 주소가 변경됐어. 로그인 또는 사이트 주소를 확인해 줘."});
@@ -306,6 +328,9 @@ const documentScript = String.raw`function readDocument(target) {
   if (url.pathname === "/manhwa/updates") {
     const until = Date.now() + 6000;
     function readCards() {
+      try { parseCards(); } catch (err) { send({error:"목록 읽기 실패 " + err.name}); }
+    }
+    function parseCards() {
       if (location.href.split("#")[0] !== url.href.split("#")[0] || blocked()) {
         return send({error:"웹뷰에서 접근 제한 또는 주소 변경을 확인했어."});
       }
@@ -315,8 +340,26 @@ const documentScript = String.raw`function readDocument(target) {
         return send({error:"웹뷰에 작품 카드가 없어. 사이트 표시 상태를 확인해 줘."});
       }
       const pager = document.querySelector(".upd-pager");
-      const html = Array.from(cards, card => card.outerHTML).join("") + (pager ? pager.outerHTML : "");
-      send({html});
+      const text = n => n ? n.textContent.trim() : "";
+      const attr = (n,k) => n && n.getAttribute(k) || "";
+      const path = a => {
+        const href = attr(a,"href");
+        if (!href) return "";
+        try {
+          const u = new URL(href,url.href);
+          return u.origin === url.origin ? u.pathname : "";
+        } catch (_) { return ""; }
+      };
+      const items = Array.from(cards, card => {
+        const q = selector => card.querySelector(selector);
+        const time = q("time.upd-thumb-time"), img = q(".upd-thumb img");
+        const cover = attr(img,"data-src") || attr(img,"src");
+        return {episode:path(q("a.upd-card-main")),series:path(q("a.upd-allbtn")),
+          name:text(q(".upd-title")),iso:attr(time,"datetime") || attr(time,"title"),
+          label:text(time),cover:/^data:/i.test(cover) ? "" : cover};
+      });
+      send({cards:items,active:Number(text(pager && pager.querySelector(".is-active"))),
+        hasNextPage:!!(pager && pager.querySelector('button[aria-label="끝 페이지"]:not([disabled])'))});
     }
     return readCards();
   }
@@ -327,7 +370,7 @@ const documentScript = String.raw`function readDocument(target) {
 
 const readerScript = String.raw`function readRenderedChapter(chapter) {
   ${accessCheck}
-  const send = value => window.flutter_inappwebview.callHandler("setResponse", JSON.stringify(value));
+  ${responseBridge}
   const deadline = Date.now() + 80000;
   const urls = new Map();
   let expected = 0;
