@@ -12,14 +12,14 @@ const mangayomiSources = [
     "hasCloudflare": true,
     "sourceCodeUrl": "https://raw.githubusercontent.com/andy0405-bot/mangayomi-sbxh/main/source.js",
     "apiUrl": "",
-    "version": "0.1.6",
+    "version": "0.1.7",
     "isManga": true,
     "itemType": 0,
     "isFullData": false,
     "appMinVerReq": "0.5.0",
     "additionalParams": "",
     "sourceCodeLanguage": 1,
-    "notes": "정상 응답 또는 앱 WebView에서 전체 페이지 주소를 확인한 회차만 지원"
+    "notes": "0.1.7 진단판 · 목록이 멈추면 이 소스에서 sb진단 검색"
   }
 ];
 
@@ -42,10 +42,10 @@ class DefaultExtension extends MProvider {
   path(url) {
     return url.replace(/^https?:\/\/[^/]+/i, "") || "/";
   }
-  async doc(path, reader = false) {
+  async doc(path, reader = false, mark = () => {}) {
     const target = this.absolute(path);
     if (!this.webOnly) {
-      try { return await this.httpDoc(target); }
+      try { mark("H1 일반 연결 응답 대기"); return await this.httpDoc(target, mark); }
       catch (error) {
         // Only a transport disconnect before an HTTP response. Never retry HTTP denials.
         if (!/Connection terminated during handshake/i.test(String(error)) ||
@@ -56,36 +56,78 @@ class DefaultExtension extends MProvider {
     if (!target.startsWith(this.base + "/")) throw new Error("웹뷰 주소가 사이트와 달라.");
     if (reader) return null; // The existing reader opens its own WebView once.
     const script = "(" + documentScript + ")(" + JSON.stringify(target) + ")";
+    mark("W1 백그라운드 웹뷰 응답 대기");
     const result = await evaluateJavascriptViaWebview(target, {}, [script], 30);
+    mark("W2 웹뷰 반환값 확인");
     if (!result) throw new Error("웹뷰에서 페이지 응답을 받지 못했어.");
+    mark("W3 웹뷰 JSON 해석");
     const data = JSON.parse(result);
+    mark("W4 웹뷰 페이지 확인");
     if (data.error) throw new Error(data.error);
     if (!data.html) throw new Error("웹뷰에서 읽을 내용이 없어.");
+    mark("W5 웹뷰 HTML 해석");
     return new Document(data.html);
   }
-  async httpDoc(path) {
+  async httpDoc(path, mark) {
     var url = this.absolute(path);
     var response = await this.client.get(url, {
       "User-Agent": "Mozilla/5.0 (compatible; Mangayomi)",
       "Referer": this.base + "/"
     });
+    mark("H2 HTTP " + response.statusCode);
     if (response.statusCode < 200 || response.statusCode >= 300) throw new Error("HTTP " + response.statusCode + " " + this.path(url));
     var html = response.body || "";
     if (!html || /(?:403 Forbidden|Access Denied|개발자 도구 차단)/i.test(html.substring(0, 1000))) {
       throw new Error("사이트 응답이 차단됐거나 비어 있음. 브라우저 HTML만으로 실접속은 확인되지 않음.");
     }
+    mark("H3 일반 HTML 해석");
     return new Document(html);
   }
   text(el) { return el ? String(el.text || "").trim() : ""; }
   attr(el, key) { return el ? String(el.attr(key) || "") : ""; }
   async listing(page, byEpisode) {
-    const doc = await this.doc("/manhwa/updates" + (page === 1 ? "" : "?page=" + page));
+    const key = "sb-diag-017-" + (byEpisode ? "latest" : "popular");
+    const started = Date.now();
+    let stage = "L0 목록 시작", timer, finished = false;
+    const mark = label => {
+      if (finished) return;
+      stage = label;
+      const record = new Date(started).toISOString() + " p" + page + " " + label;
+      try { new SharedPreferences().setString(key, record); } catch (_) {}
+    };
+    mark(stage);
+    try {
+      const job = this.readList(page, byEpisode, mark);
+      let result;
+      if (typeof setTimeout === "function" && typeof clearTimeout === "function") {
+        const limit = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("45초 응답 대기 초과")), 45000);
+        });
+        result = await Promise.race([job, limit]);
+      } else result = await job;
+      mark("L4 반환 " + result.list.length + "개");
+      return result;
+    } catch (err) {
+      const where = stage;
+      mark(where + " · 실패");
+      const message = String(err).split("\n")[0].replace(/https?:\/\/\S+/gi,"[주소]").slice(0,120);
+      throw new Error("[SB 017 " + where + "] " + message);
+    } finally {
+      finished = true;
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+  async readList(page, byEpisode, mark) {
+    const doc = await this.doc("/manhwa/updates" + (page === 1 ? "" : "?page=" + page), false, mark);
+    mark("L1 페이지 확인");
     const pager = doc.select(".upd-pager")[0];
     const active = pager && Number(this.text(pager.selectFirst(".is-active")));
     if (page > 1 && active !== page) return {list: [], hasNextPage: false};
     const hasNextPage = !!pager && pager.select('button[aria-label="끝 페이지"]:not([disabled])').length > 0;
     const list = [], seen = new Set(), times = {};
-    for (const card of doc.select("li.upd-card")) {
+    const cards = doc.select("li.upd-card");
+    mark("L2 작품 카드 " + cards.length + "개");
+    for (const card of cards) {
       const episode = this.attr(card.selectFirst("a.upd-card-main"), "href");
       const series = this.attr(card.selectFirst("a.upd-allbtn"), "href") ||
         episode.replace(/^(\/manhwa\/[^/]+)\/[^/]+$/, "$1");
@@ -103,6 +145,8 @@ class DefaultExtension extends MProvider {
       list.push({name, link: this.absolute(series),
         imageUrl: this.absolute(this.attr(card.selectFirst(".upd-thumb img"), "src"))});
     }
+    if (page === 1 && !list.length) throw new Error("목록에 유효한 작품이 없어.");
+    mark("L3 업로드 시각 저장");
     if (Object.keys(times).length) {
       new SharedPreferences().setString("updates-v1-" + ((page - 1) % 10), JSON.stringify(times));
     }
@@ -124,6 +168,11 @@ class DefaultExtension extends MProvider {
   }
   async search(query, page, filters) {
     if (page > 1) return {list:[],hasNextPage:false};
+    if (String(query).trim().toLowerCase() === "sb진단") {
+      const prefs = new SharedPreferences();
+      const read = suffix => prefs.getString("sb-diag-017-" + suffix, "") || "기록 없음";
+      throw new Error("[SB 017 · UTC] 인기 " + read("popular") + " / 최신 " + read("latest"));
+    }
     // Search HTML was not part of the supplied snapshots; do not claim supported.
     // Best-effort use of verified search form parameters.
     var d = await this.doc("/search?q=" + encodeURIComponent(query || "") + "&field=title&match=contains");

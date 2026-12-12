@@ -12,13 +12,13 @@
     "hasCloudflare": true,
     "sourceCodeUrl": "https://raw.githubusercontent.com/andy0405-bot/mangayomi-sbxh/main/source.js",
     "apiUrl": "",
-    "version": "0.1.6",
+    "version": "0.1.7",
     "isManga": true,
     "itemType": 0,
     "isFullData": false,
     "appMinVerReq": "0.5.0",
     "additionalParams": "",
     "sourceCodeLanguage": 1,
-    "notes": "정상 응답 또는 앱 WebView에서 전체 페이지 주소를 확인한 회차만 지원"
+    "notes": "0.1.7 진단판 · 목록이 멈추면 이 소스에서 sb진단 검색"
   }
 ]
