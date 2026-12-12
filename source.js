@@ -2,17 +2,17 @@ const mangayomiSources = [
   {
     "name": "SBXH9 만화 (실험)",
     "id": 2841905963,
-    "baseUrl": "https://sbxh9.com",
+    "baseUrl": "https://toki39.com",
     "lang": "ko",
     "typeSource": "single",
-    "iconUrl": "https://sbxh9.com/favicon.ico",
+    "iconUrl": "https://toki39.com/favicon.ico",
     "dateFormat": "",
     "dateFormatLocale": "ko_KR",
     "isNsfw": true,
     "hasCloudflare": true,
     "sourceCodeUrl": "https://raw.githubusercontent.com/andy0405-bot/mangayomi-sbxh/main/source.js",
     "apiUrl": "",
-    "version": "0.1.4",
+    "version": "0.1.5",
     "isManga": true,
     "itemType": 0,
     "isFullData": false,
@@ -25,9 +25,16 @@ const mangayomiSources = [
 
 class DefaultExtension extends MProvider {
   constructor() { super(); this.client = new Client({useDartHttpClient: true}); }
-  get base() { return (this.source && this.source.baseUrl) || "https://sbxh9.com"; }
+  get base() {
+    const configured = this.source && this.source.baseUrl;
+    return !configured || /^https?:\/\/sbxh9\.com\/?$/i.test(configured)
+      ? "https://toki39.com" : configured.replace(/\/$/, "");
+  }
+  // Keep existing library keys, but never request the retired host.
+  isOldLink(url) { return /^https?:\/\/sbxh9\.com\/manhwa\//i.test(url); }
   absolute(href) {
     if (!href) return "";
+    if (this.isOldLink(href)) return this.base + this.path(href);
     if (/^https?:\/\//i.test(href)) return href;
     if (href.indexOf("//") === 0) return "https:" + href;
     return this.base + (href.charAt(0) === "/" ? href : "/" + href);
@@ -169,6 +176,11 @@ class DefaultExtension extends MProvider {
 
   async getDetail(url) {
     var path=this.path(url);
+    const libraryLink = href => {
+      const current = this.absolute(href);
+      return this.isOldLink(url) && current.startsWith(this.base + "/manhwa/")
+        ? url.slice(0, url.indexOf("/manhwa/")) + this.path(current) : current;
+    };
     // Follow series page rather than episode page.
     var bits=path.split("/").filter(Boolean);
     if (bits.length > 2 && bits[0] === "manhwa") path="/"+bits.slice(0,2).join("/");
@@ -188,7 +200,7 @@ class DefaultExtension extends MProvider {
       if(!href || seen[href]) continue;
       seen[href]=true;
       var name=this.text(row.selectFirst(".ep-row-v2-title strong")) || this.text(row.selectFirst(".ep-row-v2-title"));
-      const chapter = {name:name||("회차 "+(j+1)),url:this.absolute(href)};
+      const chapter = {name:name||("회차 "+(j+1)),url:libraryLink(href)};
       const upload = times[href];
       if (upload) {
         chapter.dateUpload = upload[0];
@@ -203,7 +215,7 @@ class DefaultExtension extends MProvider {
       chapters.push(chapter);
     }
     if(!title) throw new Error("상세 페이지 제목 선택자를 찾지 못함 (구조 변경 또는 차단)");
-    return {name:title,link:this.absolute(path),imageUrl:this.absolute(this.attr(cover,"content")),
+    return {name:title,link:libraryLink(path),imageUrl:this.absolute(this.attr(cover,"content")),
       author:this.text(author),description:this.text(intro),genre:genres,
       status: d.select(".pill-status.ongoing").length ? 0 : 5, chapters:chapters};
   }
